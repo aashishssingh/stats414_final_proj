@@ -250,3 +250,13 @@ def test_private_wolf_coordination_is_still_exempt():
     strat = observed(_talk(1, role="WOLF", allies=(6,), day=2))
     assert strat.review_message(SendMessage("Tonight: Player3?", [6]), None, ctx(1)) is None
     assert json.dumps(strat.drain_events()) == "[]"
+
+
+def test_challenge_facts_count_a_repeated_rival_result_once():
+    # Kiran's latest_claimed_results: a rival repeating the same claim yields one fact, not two.
+    dead = [(5, "wolf", "vote", 1)]
+    strat = _challenged_seer(extra_msgs=[(3, 9, "Night 1: Player5 = villager.", []),
+                                         (4, 9, "Again: Player5 = villager.", []),
+                                         (5, 3, "P9, your story keeps changing.", [])], dead=dead)
+    facts = strat.challenge_facts()
+    assert facts.count("Player9 said Player5 = villager, but Player5 flipped wolf") == 1

@@ -143,4 +143,16 @@ Only one runtime per Official Agent Key can run at a time.
     on statements, contradictions or votes; count repeats once; with weak evidence still vote (helps
     against the stalling rule). VILLAGER+COMMON = 297 words.
   - `tests/test_juan_fixes.py` (5 tests); 1008 passed; `--check-tournament` 6/6.
+- 2026-12-02 **kiran-useful** (parts of Kiran's `fix/strategy-guards-and-setup`, `88d18ca`):
+  - Werewolf: `unrefuted_seer_claimants()` ignores a claimant revealed as a non-seer (clearances,
+    suspicion, "contested", seer rule (b), wolf fake-claim check, seer-claims context marks them
+    "disproven"). `latest_claimed_results()`: a repeated claim counts once, a changed result replaces
+    the old one; also used by `challenge_facts`.
+  - Pokémon `best_payload` checks both slots together, so a veto repair never doubles a kept switch's
+    destination. With only passes available it returns pass+pass (Kiran's version raised).
+  - `pyproject.toml`: exact pins (same as the installed `.venv`) and `testpaths = ["tests"]`.
+  - Not taken: default `agent/agent.py` -> TeamAgent, README/RUNBOOK Windows rewrite,
+    `scripts/validate_review.py`, `constraints-tested.txt`. Keep using `--agent agent.team_agent`.
+  - `tests/test_review_fixes.py` + `tests/test_review_stress.py` (139 cases, team-agent spec) and a
+    `challenge_facts` dedupe test; 1148 passed; `--check-tournament` 6/6.
 - **Next:** tournament day: follow `RUNBOOK.md`. No further code changes.

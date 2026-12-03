@@ -526,7 +526,7 @@ class WerewolfStrategy(GameStrategy):
         mem = self.mem
         if mem.role != SEER or mem.me not in mem.alive or mem.my_claimed:
             return None
-        if any(s != mem.me for s in mem.seer_claims):
+        if any(s != mem.me for s in mem.unrefuted_seer_claimants()):
             return "b"
         if self.known_living_wolves():
             return "a"
@@ -583,7 +583,7 @@ class WerewolfStrategy(GameStrategy):
         others = self._counterclaimants() or {s for d, s, t in mem.accusations
                                               if d == mem.day and t == mem.me and s != mem.me}
         facts = []
-        for c in mem.claimed_results:
+        for c in mem.latest_claimed_results():
             death = mem.dead.get(c.target)
             if c.speaker in others and death and death.role in (WOLF, VILLAGER, SEER):
                 revealed = WOLF if death.role == WOLF else VILLAGER
@@ -728,9 +728,9 @@ class WerewolfStrategy(GameStrategy):
         if mem.role != WOLF or mem.me not in mem.alive:
             return None
         wolves = self._wolves()
-        if any(s in wolves for s in mem.seer_claims):
+        if any(s in wolves for s in mem.unrefuted_seer_claimants()):
             return None  # one of us already claimed
-        accusers = {c.speaker for c in mem.claimed_results
+        accusers = {c.speaker for c in mem.latest_claimed_results()
                     if c.result == WOLF and c.target in wolves and c.speaker not in wolves and c.speaker in mem.alive}
         if not accusers:
             return None
@@ -758,7 +758,7 @@ class WerewolfStrategy(GameStrategy):
         """An ally certain to be voted out anyway: at least half the living players named them."""
         mem = self.mem
         named = {s for d, s, t in mem.accusations if t == ally and d == mem.day}
-        named |= {c.speaker for c in mem.claimed_results if c.target == ally and c.result == WOLF}
+        named |= {c.speaker for c in mem.latest_claimed_results() if c.target == ally and c.result == WOLF}
         return len(named & mem.alive) >= math.ceil(len(mem.alive) / 2)
 
     # -- votes and vetoes ----------------------------------------------------------------------
@@ -853,7 +853,9 @@ class WerewolfStrategy(GameStrategy):
         mem = self.mem
         out = []
         for speaker, day in sorted(mem.seer_claims.items()):
-            results = [f"P{c.target} {c.result}" for c in mem.claimed_results if c.speaker == speaker]
+            results = [f"P{c.target} {c.result}" for c in mem.latest_claimed_results() if c.speaker == speaker]
             alive = "" if speaker in mem.alive else f", dead ({mem.dead[speaker].role})" if speaker in mem.dead else ""
+            if speaker not in mem.unrefuted_seer_claimants():
+                alive += ", disproven: ignore these results"
             out.append(f"P{speaker} claims seer since day {day}{alive}: " + (", ".join(results) or "no results"))
         return out
