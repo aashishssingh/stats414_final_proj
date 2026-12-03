@@ -39,6 +39,11 @@
   - Protect twice in a row
   - Fake Out after the first turn out
   - re-setting a condition that's already up (our Tailwind, Trick Room (it would cancel), screens, same weather, terrain)
+  - Glaive Rush twice in a row; Close Combat when another move does ≥ 80% of its damage
+  - a double switch unless both slots face a likely KO
+- Turn plan (`POKEMON_FORCE_TACTICS=0` turns it off): forced turn-1 Fake Out, Tailwind while down,
+  lineup with Tailwind setter + Fake Out user; only when the model skipped them, logged
+  FAKE_OUT_FORCED / TAILWIND_FORCED / LINEUP_ROLES.
 
 **Werewolf**
 - Table: 12 players, 3 wolves, 1 seer. Night 1 is peaceful.
@@ -155,4 +160,25 @@ Only one runtime per Official Agent Key can run at a time.
     `scripts/validate_review.py`, `constraints-tested.txt`. Keep using `--agent agent.team_agent`.
   - `tests/test_review_fixes.py` + `tests/test_review_stress.py` (139 cases, team-agent spec) and a
     `challenge_facts` dedupe test; 1148 passed; `--check-tournament` 6/6.
+- 2026-12-02 **poke-tactics** (mid-tournament, after 8 Pokémon losses: greedy attacks, no Tailwind,
+  skipped Fake Out, rare Protect, Glaive Rush / Draco spam, Indeedee attacking, early double switches):
+  - Forced (only if the model skipped it; `POKEMON_FORCE_TACTICS=0` disables): turn-1 Fake Out on the
+    biggest threat (lone speed-control setter, else highest damage), not into Ghost / Inner Focus /
+    Shield Dust / Covert Cloak / Armor Tail / Queenly Majesty / Dazzling / grounded under Psychic Terrain;
+    Tailwind when ours and Trick Room are down and the setter isn't facing a likely KO (unless Prankster,
+    or Gale Wings at full HP), re-set after it expires; lineup bringing and leading setter + Fake Out user.
+    **Course-rule note:** these override the model's choice; turn off with the env switch if needed.
+  - Ranking: PROTECT RECOMMENDED on top for a slot facing a likely KO (partner alive, no Protect last
+    turn); self-drop moves at -2 or lower demoted below the best alternative unless the only likely KO;
+    Follow Me / Rage Powder on top while the partner sets Tailwind or faces a likely KO; Spore on the
+    biggest threat (not Grass / Overcoat / Goggles / statused / terrain); Will-O-Wisp vs physical,
+    Snarl vs special, Helping Hand for an ally KO, Icy Wind / Electroweb when slower; switches below Protect.
+  - Vetoes: Glaive Rush twice in a row, Close Combat when an alternative does ≥ 80%, double switch.
+  - Draft: role bonus from the card's moves/ability (Prankster/Gale Wings Tailwind 0.30, Tailwind 0.18,
+    Fake Out 0.18, Intimidate 0.12, Spore, redirection, spread, Unseen Fist / Ruin), small once the
+    role is filled; Dondozo without Tatsugiri −0.25, Trick Room cards −0.15; role bonus also in denial.
+  - Preview: always bring setter + Fake Out user and lead them together (else Fake Out + spread
+    attacker); −15 per weakness shared by the two back Pokémon.
+  - System prompt shortened to the game plan. `tests/test_poke_tactics.py` (33); 1181 passed;
+    `--check-tournament` 6/6.
 - **Next:** tournament day: follow `RUNBOOK.md`. No further code changes.

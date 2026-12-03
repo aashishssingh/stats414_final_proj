@@ -196,7 +196,8 @@ def test_the_turn_table_ranks_options_with_damage_ko_and_threats():
     assert "KO none" not in blind.prompt_context(st, CTX, "doubles_turn")["slot_1_options_ranked"][0]
 
 
-def test_a_damaging_move_into_our_ally_is_vetoed():
+def test_a_damaging_move_into_our_ally_is_vetoed(monkeypatch):
+    monkeypatch.setenv("POKEMON_FORCE_TACTICS", "0")  # isolate the veto from the turn-1 Fake Out rule
     s = strategy()
     out = _decide(s, doubles_raw(inc_options(), rilla_options()),
                   {"type": "move", "move_id": "knockoff", "target": 1},

@@ -43,7 +43,8 @@ def _decide(s, raw, slot_1):
     ("sunnyday", {"weather": "SunnyDay"}),
     ("electricterrain", {"fields": {"electricterrain": 3}}),
 ])
-def test_a_condition_already_up_is_vetoed_and_replaced(move_id, extra):
+def test_a_condition_already_up_is_vetoed_and_replaced(move_id, extra, monkeypatch):
+    monkeypatch.setenv("POKEMON_FORCE_TACTICS", "0")  # isolate the veto from the turn-1 Fake Out rule
     s = strategy()
     out = _decide(s, doubles_raw(inc_options(), _with(move_id), **extra), {"type": "move", "move_id": move_id})
     assert out.action["slot_1"].get("move_id") != move_id

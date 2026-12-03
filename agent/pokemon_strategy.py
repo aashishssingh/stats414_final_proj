@@ -16,12 +16,19 @@ clearly self-harmful moves. Helpers live in agent/pokemon/.
   takes the top-scored card (DRAFT_SAVER); a battle turn with under 30 s of
   bank takes the top-ranked option per slot (BANK_SAVER).
 - ``review_action``: vetoes (a damaging move into our non-immune ally; Protect
-  twice in a row; Fake Out after the first turn out), better replacements for
-  model fallbacks and illegal picks, and a short Sun Tzu line on draft picks.
+  twice in a row; Fake Out after the first turn out; Glaive Rush twice in a row;
+  Close Combat when another move does 80%+ of its damage; a double switch unless
+  both slots face a likely KO), better replacements for model fallbacks and
+  illegal picks, and a short Sun Tzu line on draft picks.
+- Turn plan (``POKEMON_FORCE_TACTICS``, on unless set to 0), only when the model
+  skipped it: turn-1 Fake Out on the biggest threat (FAKE_OUT_FORCED), Tailwind
+  while ours and Trick Room are down (TAILWIND_FORCED), and a lineup that brings
+  and leads our Tailwind setter + Fake Out user (LINEUP_ROLES). All logged.
 """
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -29,7 +36,7 @@ from agent.pokemon import battle
 from agent.pokemon.calc import PROTECT, make_mon
 from agent.pokemon.data import to_id
 from agent.pokemon.draft import score_cards
-from agent.pokemon.preview import bring_options, matrix
+from agent.pokemon.preview import bring_options, key_roles, matrix
 from agent.strategy_base import GameStrategy
 from altruagent import DecisionContext, GameState, LegalAction, WithReasoning
 
@@ -50,31 +57,16 @@ SUN_TZU = [
 ]
 
 SYSTEM_PROMPT = """You are playing Pokémon VGC doubles (level 50, no Tera) after a snake draft.
-The request's "strategy" block has code-computed facts: rankings, damage % ranges, KO
-chances, speed, threats. They are estimates; use them, but you choose.
+The "strategy" block has code-computed rankings, damage %, KO chances and threats. Use them; you choose.
 
-Draft: build a TEAM, not six strong cards. Cover each other's weaknesses, keep both
-physical and special attackers, get Fake Out / Intimidate / speed control / redirection,
-and deny the card that best completes the opponent's roster.
+Game plan:
+- Turn 1: Fake Out the biggest threat and set Tailwind.
+- Then focus both attacks on one foe.
+- Protect a slot that is about to be KO'd.
+- Don't repeat self-weakening moves.
 
-Team Preview: lead with Fake Out + a strong attacker, or a speed-control setter + an
-attacker. Keep a pivot that resists their main attackers in the back. Never bring four
-that share a common weakness.
-
-Each turn:
-- Concentrate force: if both slots together can KO one target, hit the same target.
-- Take a likely KO first; prefer KOing the faster or more dangerous foe.
-- Fake Out only on a Pokémon's first turn out; aim it at the foe that threatens a KO or
-  sets speed control, never at Ghost types or Inner Focus.
-- Protect a slot that faces a likely KO while its partner attacks. Never Protect twice
-  in a row. Attack a foe that Protected last turn.
-- Never damage your own ally unless it is immune; prefer single-target moves over
-  spread moves that hit your ally.
-- Use speed control early (Tailwind, Icy Wind, Electroweb, Thunder Wave; Trick Room only
-  if our side is slower).
-- Switch only when a slot is about to be KO'd and a reserve resists the expected hit.
-- If time runs out the match can be decided on remaining HP: when ahead, preserve HP;
-  when behind, trade aggressively."""
+Draft: get 1 Fake Out user, 1 Tailwind setter (Prankster best), 2-3 strong attackers, Intimidate if possible.
+Team Preview: bring and lead the Tailwind setter with the Fake Out user."""
 
 
 def _observation(state: GameState) -> dict:
@@ -88,6 +80,11 @@ def _template(state: GameState, kind: str) -> dict | None:
         if isinstance(tmpl, dict) and tmpl.get("type") == kind:
             return tmpl
     return None
+
+
+def force_tactics_enabled() -> bool:
+    """POKEMON_FORCE_TACTICS=0 turns off the forced turn-1 Fake Out / Tailwind (rules stay as rankings)."""
+    return os.environ.get("POKEMON_FORCE_TACTICS", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _seconds_until(iso: object) -> float | None:
@@ -115,6 +112,7 @@ class PokemonStrategy(GameStrategy):
         self.active_since: dict[str, int] = {}  # species -> turn it came in (this stint)
         self._prev_active: set[str] = set()
         self.last_protect: dict[str, int] = {}  # species -> turn it last used Protect
+        self.last_move: dict[str, tuple[str, int]] = {}  # species -> (move id, turn) we last chose
         self.vetoes: list[str] = []
         self.savers: list[str] = []
         self.events: list[str] = []
@@ -299,9 +297,18 @@ class PokemonStrategy(GameStrategy):
         fallback = bool(reason) and reason.startswith("Fallback")
         if state.phase == "draft":
             return self._review_draft(action, reason, fallback, state)
-        if isinstance(action, dict) and action.get("type") == "select_lineup" and fallback:
-            better = self._best_lineup(state)
-            return WithReasoning(better, "Lineup from the matchup table.") if better else value
+        if isinstance(action, dict) and action.get("type") == "select_lineup":
+            if fallback:
+                better = self._best_lineup(state)
+                return WithReasoning(better, "Lineup from the matchup table.") if better else value
+            missing = self._lineup_missing_roles(action, state)
+            if missing and force_tactics_enabled():
+                better = self._best_lineup(state)
+                if better:
+                    self._note("LINEUP_ROLES", f"{missing}; using {', '.join(better['bring'])} "
+                                               f"lead {' + '.join(better['leads'])}")
+                    return WithReasoning(better, "Bring and lead our Tailwind setter and Fake Out user.")
+            return value
         if isinstance(action, dict) and action.get("type") == "doubles_turn":
             return self._review_doubles(action, reason, fallback, state)
         return value
@@ -344,7 +351,24 @@ class PokemonStrategy(GameStrategy):
                 return {"type": "select_lineup", "bring": bring, "leads": leads}
         return None
 
-    def _violations(self, row: battle.Row, board: battle.Board) -> str | None:
+    def _lineup_missing_roles(self, action: dict, state: GameState) -> str | None:
+        """What the model's lineup leaves out: our Tailwind setter / Fake Out user in the bring or the leads."""
+        try:
+            ours, _ = self._preview_mons(state)
+            setter, fake_out = key_roles(ours)
+            bring = {to_id(x) for x in action.get("bring") or []}
+            leads = {to_id(x) for x in action.get("leads") or []}
+            problems = []
+            for label, mon in (("Tailwind setter", setter), ("Fake Out user", fake_out)):
+                if mon is not None and mon.species not in bring:
+                    problems.append(f"{label} {mon.species} not brought")
+                elif mon is not None and mon.species not in leads:
+                    problems.append(f"{label} {mon.species} not leading")
+            return "; ".join(problems) or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _violations(self, row: battle.Row, board: battle.Board, rows: list[battle.Row] | None = None) -> str | None:
         slot = row.slot
         mon = board.ours[slot]
         sid = mon.species if mon else ""
@@ -359,6 +383,15 @@ class PokemonStrategy(GameStrategy):
             up = battle.already_active(board, row.move_id)
             if up:
                 return f"slot {slot}: {row.move_id} wasted ({up})"
+        if row.kind == "move" and row.move_id in battle.NO_REPEAT and self.last_move.get(sid) == (row.move_id, self.turn - 1):
+            return f"slot {slot}: {row.move_id} two turns in a row"
+        if row.kind == "move" and row.move_id == "closecombat" and rows:
+            cc = (row.low + row.high) / 2
+            alts = [r for r in rows if r.kind == "move" and r.damaging and not r.hits_ally
+                    and r.move_id != "closecombat" and r.move_id not in battle.SELF_DROP]
+            if cc > 0 and any((r.low + r.high) / 2 >= 0.8 * cc and (r.ko == "likely" or row.ko != "likely")
+                              for r in alts):
+                return f"slot {slot}: closecombat when another move does 80%+ of its damage"
         return None
 
     def _review_doubles(self, action: dict, reason: str | None, fallback: bool, state: GameState) -> Any:
@@ -369,29 +402,107 @@ class PokemonStrategy(GameStrategy):
         if fallback:
             payload = battle.best_payload(tables, exclude=self._bad_keys(tables, board))
             self._log("[pokemon] model fallback replaced by the top-ranked option per slot")
+            payload = self._force_tactics(payload, board, tables)
             self._remember(payload, board)
             return WithReasoning(payload, "Best options from the damage table.")
         payload = dict(action)
         bad_slots = {}
+        rows_by_slot = [tables[s] if s < len(tables) else [] for s in (0, 1)]
         for slot in (0, 1):
             choice = payload.get(f"slot_{slot}") or {}
-            row = self._row_for(tables[slot] if slot < len(tables) else [], choice)
-            problem = self._violations(row, board) if row else None
+            row = self._row_for(rows_by_slot[slot], choice)
+            problem = self._violations(row, board, rows_by_slot[slot]) if row else None
             if problem:
                 bad_slots[slot] = problem
+        exclude = self._bad_keys(tables, board)
+        double = self._double_switch(payload, board)
+        if double is not None and double not in bad_slots:
+            bad_slots[double] = f"slot {double}: double switch while not both slots face a likely KO"
+            exclude.setdefault(double, set()).update(r.key for r in rows_by_slot[double] if r.kind == "switch")
         if bad_slots:
             keep = {s: payload[f"slot_{s}"] for s in (0, 1) if s not in bad_slots}
-            payload = battle.best_payload(tables, exclude=self._bad_keys(tables, board), keep=keep)
+            payload = battle.best_payload(tables, exclude=exclude, keep=keep)
             for problem in bad_slots.values():
                 self.vetoes.append(problem)
                 self.events.append(f"VETO: {problem}")
                 self._log(f"[pokemon] VETO {problem}")
             reason = "Adjusted to avoid a self-harmful move."
+        forced = self._force_tactics(payload, board, tables)
+        if forced != payload:
+            payload, reason = forced, (reason or "") + " Turn plan: Fake Out / Tailwind."
         self._remember(payload, board)
-        return WithReasoning(payload, reason)
+        return WithReasoning(payload, reason.strip() if reason else reason)
+
+    def _double_switch(self, payload: dict, board: battle.Board) -> int | None:
+        """The slot to un-switch when both slots switch but not both face a likely KO."""
+        if not all((payload.get(f"slot_{s}") or {}).get("type") == "switch" for s in (0, 1)):
+            return None
+        if any(m is None for m in board.ours[:2]):
+            return None  # a fainted slot must switch (forced switch), not a choice
+        danger = [battle.threatened(board, s) for s in (0, 1)]
+        if danger == ["likely", "likely"]:
+            return None
+        rank = {"likely": 2, "possible": 1, "none": 0}
+        return 0 if rank[danger[0]] < rank[danger[1]] else 1
+
+    def _force_tactics(self, payload: dict, board: battle.Board, tables: list[list[battle.Row]]) -> dict:
+        """Turn-1 Fake Out and Tailwind when the model skipped them (never raises; logged)."""
+        if not force_tactics_enabled():
+            return payload
+        try:
+            out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in payload.items()}
+            chosen = [out.get(f"slot_{s}") or {} for s in (0, 1)]
+            forced: set[int] = set()
+
+            # 1. Fake Out on a slot's first turn out, unless one of our slots already uses it.
+            if not any(to_id(c.get("move_id")) == "fakeout" for c in chosen):
+                for slot in (0, 1):
+                    rows = tables[slot] if slot < len(tables) else []
+                    mon = board.ours[slot] if slot < len(board.ours) else None
+                    if mon is None or self.active_since.get(mon.species, self.turn) < self.turn:
+                        continue
+                    fo = [r for r in rows if r.move_id == "fakeout" and r.target and r.target > 0
+                          and not battle.fake_out_blocked(board, r.target)]
+                    if not fo:
+                        continue
+                    want = battle.biggest_threat(board)
+                    row = next((r for r in fo if r.target == want), None) or max(
+                        fo, key=lambda r: battle.foe_threat(board, r.target))
+                    out[f"slot_{slot}"] = dict(row.payload)
+                    forced.add(slot)
+                    self._note("FAKE_OUT_FORCED", f"slot {slot} {mon.species} -> P{row.target} "
+                                                  f"{board.foes[row.target - 1].species}")
+                    break
+
+            # 2. Tailwind when it isn't up and Trick Room isn't up.
+            chosen = [out.get(f"slot_{s}") or {} for s in (0, 1)]
+            if not board.tailwind_ours and not board.trick_room \
+                    and not any(to_id(c.get("move_id")) == "tailwind" for c in chosen):
+                for slot in (0, 1):
+                    if slot in forced:
+                        continue
+                    rows = tables[slot] if slot < len(tables) else []
+                    mon = board.ours[slot] if slot < len(board.ours) else None
+                    tw = next((r for r in rows if r.move_id == "tailwind"), None)
+                    if mon is None or tw is None:
+                        continue
+                    priority = mon.ability == "prankster" or (mon.ability == "galewings" and mon.hp_fraction >= 1.0)
+                    if battle.threatened(board, slot) == "likely" and not priority:
+                        continue
+                    out[f"slot_{slot}"] = dict(tw.payload)
+                    self._note("TAILWIND_FORCED", f"slot {slot} {mon.species}")
+                    break
+            return out
+        except Exception as exc:  # noqa: BLE001 - a hook must never raise
+            self._log(f"[pokemon] force tactics skipped ({type(exc).__name__}: {exc})")
+            return payload
+
+    def _note(self, kind: str, detail: str) -> None:
+        self.events.append(f"{kind}: {detail}")
+        self._log(f"[pokemon] {kind}: {detail}")
 
     def _bad_keys(self, tables, board) -> dict[int, set]:
-        return {slot: {r.key for r in rows if self._violations(r, board)} for slot, rows in enumerate(tables)}
+        return {slot: {r.key for r in rows if self._violations(r, board, rows)} for slot, rows in enumerate(tables)}
 
     @staticmethod
     def _row_for(rows: list[battle.Row], choice: dict) -> battle.Row | None:
@@ -410,3 +521,5 @@ class PokemonStrategy(GameStrategy):
             mon = board.ours[slot] if slot < len(board.ours) else None
             if mon and choice.get("type") == "move" and to_id(choice.get("move_id")) in PROTECT:
                 self.last_protect[mon.species] = self.turn
+            if mon and choice.get("type") == "move":
+                self.last_move[mon.species] = (to_id(choice.get("move_id")), self.turn)

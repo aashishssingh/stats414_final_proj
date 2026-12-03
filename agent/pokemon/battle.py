@@ -22,6 +22,7 @@ from agent.pokemon.calc import (
     effective_speed,
     ko_chance,
     make_mon,
+    stat,
     tags,
     type_multiplier,
 )
@@ -97,6 +98,58 @@ def already_active(board: "Board", move_id: str) -> str | None:
     if mid in _WEATHER_IDS and any(w in to_id(board.weather) for w in _WEATHER_IDS[mid]):
         return f"the weather from {mid} is already up"
     return None
+
+
+# Moves that drop the user's attacking stat (stat key) and moves that weaken the user next turn.
+SELF_DROP = {"dracometeor": "spa", "overheat": "spa", "leafstorm": "spa", "makeitrain": "spa",
+             "fleurcannon": "spa", "psychoboost": "spa"}
+NO_REPEAT = {"glaiverush"}  # the user takes double damage until its next turn
+SPEED_SETTERS = {"tailwind", "trickroom", "icywind", "electroweb", "thunderwave"}
+PRIORITY_BLOCK_ABILITIES = {"armortail", "queenlymajesty", "dazzling"}
+
+
+def grounded(mon: Mon) -> bool:
+    return "flying" not in mon.types and mon.ability != "levitate" and mon.item != "airballoon"
+
+
+def fake_out_blocked(board: "Board", target: int | None) -> str | None:
+    """Why Fake Out on this foe target would fail or not flinch, or None if it works."""
+    foe = board.foes[target - 1] if target and 0 < target <= len(board.foes) else None
+    if foe is None:
+        return "no foe there"
+    if type_multiplier("normal", foe) == 0:
+        return "Ghost type"
+    if foe.ability in ("innerfocus", "shielddust") or foe.item == "covertcloak":
+        return "no flinch (" + (foe.item if foe.item == "covertcloak" else foe.ability) + ")"
+    for f in board.foes:
+        if f is not None and f.ability in PRIORITY_BLOCK_ABILITIES:
+            return f"priority blocked ({f.ability})"
+    if "psychicterrain" in board.field_ids and grounded(foe):
+        return "Psychic Terrain blocks priority"
+    return None
+
+
+def foe_threat(board: "Board", target: int) -> float:
+    """Highest estimated damage % this foe deals to one of our actives (0 if empty)."""
+    foe = board.foes[target - 1] if 0 < target <= len(board.foes) else None
+    if foe is None:
+        return 0.0
+    return max((best_attack(foe, me)[1] for me in board.ours if me is not None), default=0.0)
+
+
+def is_speed_setter(mon: Mon | None) -> bool:
+    return mon is not None and any(m.id in SPEED_SETTERS for m in mon.moves)
+
+
+def biggest_threat(board: "Board") -> int | None:
+    """Foe target (1/2) to disrupt first: a lone speed-control setter, else the higher damage dealer."""
+    alive = [t for t in (1, 2) if t - 1 < len(board.foes) and board.foes[t - 1] is not None]
+    if not alive:
+        return None
+    setters = [t for t in alive if is_speed_setter(board.foes[t - 1])]
+    if len(setters) == 1:
+        return setters[0]
+    return max(alive, key=lambda t: (foe_threat(board, t), -t))
 
 
 def _has(container: object, word: str) -> bool:
@@ -193,6 +246,9 @@ def rank_slot(board: Board, template_slot: dict, slot: int, *, first_turn_out: b
     danger = threatened(board, slot)
     ally_danger = threatened(board, 1 - slot)
     foes_alive = [f for f in board.foes if f is not None]
+    top_threat = biggest_threat(board)
+    ally_sets_tailwind = ally is not None and any(m.id == "tailwind" for m in ally.moves) \
+        and not board.tailwind_ours and not board.trick_room
     rows: list[Row] = []
     for index, option in enumerate(template_slot.get("options") or []):
         kind = option.get("type")
@@ -202,10 +258,10 @@ def rank_slot(board: Board, template_slot: dict, slot: int, *, first_turn_out: b
         if kind == "switch":
             species = option.get("species")
             reserve = reserves.get(to_id(species))
-            score = -5.0
+            score = -15.0  # prefer attacking or Protect over switching
             if danger == "likely" and reserve is not None:
                 taken = max((best_attack(f, reserve)[1] for f in foes_alive), default=0)
-                score = 25.0 if taken < 50 else -5.0
+                score = 15.0 if taken < 50 else -15.0
             rows.append(Row(slot, index, {"type": "switch", "species": species},
                             f"opt {index}: switch to {species}", score, "switch"))
             continue
@@ -257,17 +313,19 @@ def rank_slot(board: Board, template_slot: dict, slot: int, *, first_turn_out: b
                 if foes_alive:
                     first = _moves_first(board, me, foes_alive[0], mv.priority)
             score += {"likely": 50, "possible": 20}.get(ko, 0)
+            foe_t = board.foes[target - 1] if target and target > 0 and target - 1 < len(board.foes) else None
             if mv.id == FAKE_OUT:
                 if not first_turn_out:
                     score -= 200
                     parts.append("FAILS: not this Pokémon's first turn out")
                 else:
-                    foe = board.foes[target - 1] if target and target > 0 and target - 1 < len(board.foes) else None
-                    if foe is not None and (type_multiplier("normal", foe) == 0 or foe.ability == "innerfocus"):
+                    blocked = fake_out_blocked(board, target)
+                    if blocked:
                         score -= 40
-                        parts.append("no flinch (Ghost or Inner Focus)")
+                        parts.append(f"no flinch: {blocked}")
                     else:
-                        score += 35
+                        score += 45 + (10 if target == top_threat else 0)
+                        parts.append("FAKE OUT: first turn out")
             if "PROTECT" in mv_tags:
                 score += {"likely": 45, "possible": 20}.get(danger, 5)
                 if protected_last_turn:
@@ -279,13 +337,50 @@ def rank_slot(board: Board, template_slot: dict, slot: int, *, first_turn_out: b
                 if mv.id == "trickroom":
                     score += 30 if ours_avg < foes_avg and not board.trick_room else -30
                 elif mv.id == "tailwind":
-                    score += 30 if not board.tailwind_ours and board.turn <= 3 else 3
+                    if board.tailwind_ours or board.trick_room:
+                        score += 3
+                    else:
+                        score += 60
+                        parts.append("TAILWIND: not up")
                 else:
-                    score += 12 if board.turn <= 3 else 4
+                    score += 20 if foes_avg > ours_avg and not board.tailwind_ours else 6
             if "REDIRECTION" in mv_tags:
-                score += 15 if ally_danger != "none" else 3
-            if not mv.damaging and not (mv_tags & {"PROTECT", "SPEED_CONTROL", "REDIRECTION"}) and mv.id != FAKE_OUT:
+                if ally_danger == "likely" or ally_sets_tailwind:
+                    score += 60
+                    parts.append("REDIRECT: " + ("ally faces a likely KO" if ally_danger == "likely"
+                                                 else "ally is setting Tailwind"))
+                else:
+                    score += 15 if ally_danger == "possible" else 3
+            if mv.id in ("spore", "sleeppowder"):
+                why = _sleep_blocked(board, foe_t)
+                if why:
+                    score -= 20
+                    parts.append(f"no effect: {why}")
+                elif foe_t is not None:
+                    score += 40 + (15 if target == top_threat else 0)
+                    parts.append("SLEEP the " + ("biggest threat" if target == top_threat else "foe"))
+            if mv.id == "willowisp" and foe_t is not None:
+                if "fire" in foe_t.types or foe_t.status or stat(foe_t, "atk") <= stat(foe_t, "spa"):
+                    score -= 10
+                else:
+                    score += 35
+                    parts.append("burns a physical attacker")
+            if mv.id == "snarl" and any(stat(f, "spa") > stat(f, "atk") for f in foes_alive):
+                score += 15
+                parts.append("lowers special attackers")
+            if mv.id == "helpinghand" and ally is not None:
+                ally_ko = any(ko_chance(*damage_range(ally, f, m, weather=board.weather)[:2], f.hp_fraction * 100)
+                              != "none" for f in foes_alive for m in ally.moves if m.damaging)
+                score += 25 if ally_ko else 2
+                if ally_ko:
+                    parts.append("boosts an ally KO")
+            if not mv.damaging and not (mv_tags & {"PROTECT", "SPEED_CONTROL", "REDIRECTION"}) \
+                    and mv.id not in (FAKE_OUT, "spore", "sleeppowder", "willowisp", "helpinghand"):
                 score += 5
+            if mv.id in SELF_DROP:
+                stage = me.boosts.get(SELF_DROP[mv.id], 0)
+                if stage < 0:
+                    parts.append(f"user's {SELF_DROP[mv.id]} at {stage:+d}")
             payload = {"type": "move", "move_id": option.get("move_id")}
             if targets:
                 payload["target"] = target
@@ -295,7 +390,54 @@ def rank_slot(board: Board, template_slot: dict, slot: int, *, first_turn_out: b
                     f"hits ally {'YES' if hits_ally else 'no'} | moves first {first_txt}{note}")
             rows.append(Row(slot, index, payload, text, round(score, 1), "move", mv.id, target, hits_ally,
                             mv.damaging, mv_tags, low, high, ko))
+    _demote_weakened_self_drops(rows, me)
+    redirect = [r for r in rows if "REDIRECT: " in r.text]
+    if redirect:  # prefer redirection while the partner sets Tailwind or faces a likely KO
+        top = max((r.score for r in rows), default=0.0)
+        for r in redirect:
+            r.score = round(top + 1, 1)
+    if danger == "likely" and ally is not None and not protected_last_turn:
+        protect_rows = [r for r in rows if "PROTECT" in r.tags]
+        if protect_rows:
+            top = max((r.score for r in rows), default=0.0)
+            for r in protect_rows:
+                r.score = round(top + 1, 1)
+                r.text += " [PROTECT RECOMMENDED: likely KO this turn]"
     return sorted(rows, key=lambda r: -r.score)
+
+
+def _sleep_blocked(board: Board, foe: Mon | None) -> str | None:
+    if foe is None:
+        return "no foe there"
+    if "grass" in foe.types or foe.ability in ("overcoat", "insomnia", "vitalspirit", "sweetveil") \
+            or foe.item == "safetygoggles":
+        return "immune to powder / sleep"
+    if foe.status:
+        return f"already {foe.status}"
+    if grounded(foe) and ("electricterrain" in board.field_ids or "mistyterrain" in board.field_ids):
+        return "terrain prevents sleep"
+    return None
+
+
+def _demote_weakened_self_drops(rows: list[Row], me: Mon | None) -> None:
+    """With the attacking stat at -2 or lower, a self-dropping move goes below the best
+    alternative, unless it is the only likely KO."""
+    if me is None:
+        return
+    weak = [r for r in rows if r.move_id in SELF_DROP and me.boosts.get(SELF_DROP[r.move_id], 0) <= -2]
+    if not weak:
+        return
+    others = [r for r in rows if r.kind == "move" and r not in weak and not r.hits_ally]
+    if not others:
+        return
+    other_ko = any(r.ko == "likely" for r in others)
+    best_other = max(r.score for r in others)
+    for r in weak:
+        if r.ko == "likely" and not other_ko:
+            continue
+        if r.score >= best_other:
+            r.score = round(best_other - 1, 1)
+            r.text += f" [demoted: {SELF_DROP[r.move_id]} already {me.boosts.get(SELF_DROP[r.move_id], 0):+d}]"
 
 
 def threats(board: Board) -> list[str]:
