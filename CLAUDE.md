@@ -135,4 +135,12 @@ Only one runtime per Official Agent Key can run at a time.
     two chats, one code-written factual third chat (asks for night-by-night results, cites a flip that
     contradicts the rival's result or vote). The 2-chat cap lives in `examples/`, so it can't be raised.
   - `tests/test_ww_tone.py` (32 tests); 1003 passed; `--check-tournament` 6/6.
+- 2026-12-02 **juan-fixes** (Juan's PRs #1/#2, reviewed and reworked):
+  - Pokémon: a move with exactly one legal target uses it without a retry call. Moved out of
+    `examples/` into `agent/pokemon/targets.py` (TeamAgent wraps the doubles adapter); each fix is
+    logged as a `TARGET_FIXED` event. Multi-target moves still need the model's legal pick.
+  - Villager prompt, day 1: ask one quiet player a question; quiet alone is no reason to vote; base votes
+    on statements, contradictions or votes; count repeats once; with weak evidence still vote (helps
+    against the stalling rule). VILLAGER+COMMON = 297 words.
+  - `tests/test_juan_fixes.py` (5 tests); 1008 passed; `--check-tournament` 6/6.
 - **Next:** tournament day: follow `RUNBOOK.md`. No further code changes.

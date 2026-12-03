@@ -42,6 +42,7 @@ from dotenv import load_dotenv
 from agent.decision_log import DecisionLog, describe_action
 from agent.llm_config import CallLimits, TeamConfig, game_family, limits_for
 from agent.openai_client import LLMError, LLMQuotaExceeded, LLMRateLimited, LLMResult, RobustOpenAIProvider
+from agent.pokemon.targets import single_target_doubles_choice
 from agent.pokemon_strategy import PokemonStrategy
 from agent.strategy_base import GameStrategy
 from agent.werewolf_strategy import WerewolfStrategy
@@ -54,6 +55,7 @@ from examples.llm_agent import (
     _SYSTEM_PROMPT,
     MAX_ATTEMPTS,
     MIN_ATTEMPT_SECONDS,
+    STRUCTURED_ADAPTERS,
     TEAM_GAMES,
     TRANSCRIPT_LIMIT,
     LLMAgent,
@@ -85,6 +87,8 @@ class TeamAgent(LLMAgent):
         sleep: Callable[[float], None] = time.sleep,
         **kwargs: Any,
     ) -> None:
+        # Doubles turns use the single-legal-target fix (agent/pokemon/targets.py); examples/ stays as shipped.
+        kwargs.setdefault("adapters", {**STRUCTURED_ADAPTERS, "doubles_turn": self._doubles_choice})
         super().__init__(provider, log=log, clock=clock, **kwargs)
         self.config = config or TeamConfig()
         self.decision_log = decision_log or DecisionLog(log=log)
@@ -95,6 +99,13 @@ class TeamAgent(LLMAgent):
         self._retry_note: str | None = None  # extra instruction for a regenerated message
         self._result_logged: set[str] = set()
         self._decision_started: float | None = None  # the budget covers the WHOLE decision, regenerations included
+
+    def _doubles_choice(self, action: LegalAction, state: GameState) -> Choice:
+        return single_target_doubles_choice(action, state, on_fix=self._note_target_fix)
+
+    def _note_target_fix(self, note: str) -> None:
+        self._meta.setdefault("events", []).append(note)
+        self._log(f"[team] {note}")
 
     # -- strategy hooks -----------------------------------------------------------------------
 

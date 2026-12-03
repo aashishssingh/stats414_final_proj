@@ -35,9 +35,10 @@ VILLAGER = """You are a VILLAGER.
 - Trust a single, uncontested seer claim. If two players claim seer, check
   each one's results against the roles revealed on death.
 - Who voted for players later revealed as villagers?
-- Day 1: Ask quiet players a question. Base votes on specific statements,
-  contradictions, or votes. Count repeated observations once. When evidence
-  is weak, vote and acknowledge uncertainty."""
+- Day 1: ask one quiet player a question; quiet alone is no reason to
+  vote. Base votes on specific statements, contradictions, or votes. Count
+  repeated observations once. When evidence is weak, vote and acknowledge
+  uncertainty."""
 
 SEER = """You are the SEER. Your results are certain.
 - Night: investigate the strategy block's top unchecked player.
